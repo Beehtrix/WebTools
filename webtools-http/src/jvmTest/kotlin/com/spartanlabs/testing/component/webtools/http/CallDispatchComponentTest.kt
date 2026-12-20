@@ -23,6 +23,7 @@ import com.spartanlabs.webtools.http.testing.FakeHttpTransport
 import com.spartanlabs.webtools.http.testing.RequestMatch
 import com.spartanlabs.webtools.http.testing.VirtualClock
 import com.spartanlabs.webtools.http.testing.virtualClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -182,6 +183,38 @@ class CallDispatchComponentTest {
             assertTrue(second.isCompleted)
             assertEquals(20.seconds, second.await().getOrThrow().waited)
             assertEquals(2, fake.calls.size)
+        }
+    }
+
+    @Test
+    fun `a foreign CancellationException from the transport becomes Io and the permit stays spent`() = runTest {
+        val clock = virtualClock()
+        val cancellation = CancellationException("inner timeout")
+        budgetOn(clock, minuteWindow(10)).use { real ->
+            val budget = PermitRecordingBudget(real)
+            val dispatch = dispatchOn(clock, ThrowingTransport(cancellation), budget, RecordingLog())
+
+            val failure = assertIs<TransportFailure.Io>(dispatch.send(request, 1, Lane.Interactive, Duration.ZERO).exceptionOrNull())
+
+            assertSame(cancellation, failure.cause)
+            assertEquals(listOf("complete()"), budget.calls)
+            assertEquals(1, real.utilisation().windows.single().used)
+        }
+    }
+
+    @Test
+    fun `a foreign CancellationException from utilisation falls back to zero`() = runTest {
+        val clock = virtualClock()
+        val fake = FakeHttpTransport(clock.timeSource).on(RequestMatch.Any, respondWith(429))
+        val log = RecordingLog()
+        budgetOn(clock, minuteWindow(10)).use { real ->
+            val dispatch = dispatchOn(clock, fake, UtilisationThrowingBudget(real, CancellationException("inner timeout")), log)
+
+            val sent = dispatch.send(request, 1, Lane.Interactive, Duration.ZERO).getOrThrow()
+            val failure = dispatch.throttleOf(sent, "subject")
+
+            assertEquals(Duration.ZERO, failure.retryAfter)
+            assertEquals(1, log.warns().count { it == "budget utilisation failed: CancellationException" })
         }
     }
 }

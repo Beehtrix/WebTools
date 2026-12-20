@@ -1,5 +1,7 @@
 package com.spartanlabs.webtools.http
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -17,6 +19,25 @@ internal inline fun <T> catchNonFatal(block: () -> T): Result<T> =
         Result.success(block())
     } catch (e: CancellationException) {
         throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+/**
+ * The suspend-aware counterpart of [catchNonFatal]: a [CancellationException] escapes only when the calling
+ * coroutine is itself cancelled; a foreign cancellation (for example an inner timeout or a cancelled
+ * `Deferred`) becomes `Result.failure` so a port that throws instead of returning a value still yields a value.
+ *
+ * @param block the suspending code to run.
+ * @return the value, or the non-fatal exception it threw.
+ * @throws CancellationException if the calling coroutine was cancelled.
+ */
+internal suspend inline fun <T> catchNonFatalSuspend(block: () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(e)
     } catch (e: Exception) {
         Result.failure(e)
     }
