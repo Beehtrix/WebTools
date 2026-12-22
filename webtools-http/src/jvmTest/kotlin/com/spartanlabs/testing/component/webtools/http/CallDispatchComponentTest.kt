@@ -3,6 +3,7 @@ package com.spartanlabs.testing.component.webtools.http
 import com.spartanlabs.testing.support.webtools.http.FETCH_URL
 import com.spartanlabs.testing.support.webtools.http.PermitRecordingBudget
 import com.spartanlabs.testing.support.webtools.http.RecordingLog
+import com.spartanlabs.testing.support.webtools.http.SuspendedUtilisationBudget
 import com.spartanlabs.testing.support.webtools.http.ThrowingSignalsReader
 import com.spartanlabs.testing.support.webtools.http.ThrowingTransport
 import com.spartanlabs.testing.support.webtools.http.UtilisationThrowingBudget
@@ -43,7 +44,7 @@ import kotlin.time.Duration.Companion.seconds
  * Level 2 - `CallDispatch`, built directly from its parts: a signal reader that throws gives `RateSignals.None` with one `WARN` naming the exception's
  * class and the permit completed; a `utilisation()` that throws falls back to the server's `Retry-After`, or to zero, with one `WARN`; a transport
  * that throws an exception, a `CancellationException` that is not the caller's own included, becomes `TransportFailure.Io` with the permit left spent;
- * the caller's own cancellation propagates with the permit left spent; an `Error` from the transport or the reader propagates with the
+ * the caller's own cancellation propagates, with the permit left spent when it lands in the transport; an `Error` from the transport or the reader propagates with the
  * permit left spent; `Sent.waited` is the time from the request to the grant on the injected time source.
  */
 class CallDispatchComponentTest {
@@ -240,6 +241,26 @@ class CallDispatchComponentTest {
 
             assertEquals(Duration.ZERO, failure.retryAfter)
             assertEquals(1, log.warns().count { it == "budget utilisation failed: CancellationException" })
+        }
+    }
+
+    @Test
+    fun `the caller's own cancellation propagates while the utilisation is read`() = runTest {
+        val clock = virtualClock()
+        val fake = FakeHttpTransport(clock.timeSource).on(RequestMatch.Any, respondWith(429))
+        val log = RecordingLog()
+        budgetOn(clock, minuteWindow(10)).use { real ->
+            val dispatch = dispatchOn(clock, fake, SuspendedUtilisationBudget(real), log)
+            val sent = dispatch.send(request, 1, Lane.Interactive, Duration.ZERO).getOrThrow()
+            var outcome: Result<Any>? = null
+            val call = launch { outcome = runCatching { dispatch.throttleOf(sent, "subject") } }
+            clock.advanceBy(Duration.ZERO)                                       // the call waits in `utilisation()`
+
+            call.cancel()
+            clock.advanceBy(Duration.ZERO)
+
+            assertIs<CancellationException>(outcome?.exceptionOrNull())
+            assertEquals(emptyList(), log.warns())
         }
     }
 }
